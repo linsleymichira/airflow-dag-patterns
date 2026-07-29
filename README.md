@@ -121,9 +121,11 @@ sources:
   - name: nyc_collisions
     socrata_id: h9gi-nx95
     primary_key: collision_id
-    freshness_field: crash_date
+    freshness_field: ":updated_at"   # publication time, so late arrivals land
     asset_uri: raw_collisions
     schedule: "@daily"
+    soft_fail: true                  # monthly batches: a timeout is lag, not a fault
+    stall_after_days: 45             # past this, the skip raises a structured alert
   - name: nyc_noise_complaints
     socrata_id: erm2-nwe9
     primary_key: unique_key
