@@ -16,6 +16,7 @@ production scale-out story: adding a source = a YAML diff, not a Python diff.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -68,17 +69,30 @@ def build_source_dag(cfg: dict[str, Any]):
     asset_uri = cfg["asset_uri"]
     schedule = cfg.get("schedule", "@daily")
     where_filter = cfg.get("where_filter")
+    # Opt-in per source, defaulting to False. A source that publishes continuously (311, noise)
+    # must still FAIL and page on a 6-hour sensor timeout, because for those a timeout means a
+    # genuine publication stall. A source that publishes in slow batches (collisions lag by
+    # roughly a month) would otherwise page on every bleeding-edge interval for normal lag.
+    # Setting this globally would silence the real stall alert on all three sources.
+    soft_fail = cfg.get("soft_fail", False)
+    # Skip-age alerting for soft_fail sources. soft_fail turns a timeout into a SKIP, which
+    # makes a permanent outage look exactly like ordinary lag. Past this many days of silence
+    # the source emits a structured stall alert while still skipping, so expected lag stays
+    # quiet and a real stall becomes observable. None disables the check.
+    #
+    # Deliberately fired from on_skipped_callback rather than from inside the poke. A
+    # reschedule-mode sensor polling every 5 minutes for 6 hours pokes ~72 times, so alerting
+    # per-poke would emit ~72 identical lines per run, which is the alert fatigue the repo's
+    # own design notes argue against. The skip callback fires exactly once, at the moment the
+    # timeout actually converts to a SKIP.
+    stall_after_days = cfg.get("stall_after_days")
     table = f"raw_{asset_uri.removeprefix('raw_')}"
 
     asset = Asset(asset_uri)
     socrata_url = _socrata_url(socrata_id)
 
-    def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
-        # Factory peers ship with a safe default freshness rule so they're runnable
-        # out of the box: proceed iff the source's max freshness timestamp is newer
-        # than the interval start. The hand-written nyc_311_pipeline keeps the
-        # TODO(human) hook because that's where the production-grade rule (which
-        # adds a row-count threshold) is meant to be authored.
+    def _max_freshness() -> pendulum.DateTime:
+        """Max value of the source's freshness field. Shared by the poke and the stall check."""
         response = requests.get(
             socrata_url,
             params={"$select": f"max({freshness_field}) AS max_freshness"},
@@ -86,16 +100,63 @@ def build_source_dag(cfg: dict[str, Any]):
             timeout=30,
         )
         response.raise_for_status()
-        raw_value = response.json()[0]["max_freshness"]
-        max_freshness = pendulum.parse(raw_value)
+        return pendulum.parse(response.json()[0]["max_freshness"])
+
+    def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
+        # Factory peers ship with a safe default freshness rule so they're runnable out of the
+        # box: proceed iff the source's max publication timestamp is newer than the interval
+        # start. For sources that expose one, freshness_field is a PUBLICATION timestamp
+        # (":updated_at"), so the same field drives the poke and the extract window and late
+        # arrivals stay reachable without a manual historical rerun.
+        max_freshness = _max_freshness()
+        is_fresh = max_freshness > data_interval_start
         logger.info(
-            "[%s] freshness poll: max_%s=%s data_interval_start=%s",
+            "[%s] freshness poll: max_%s=%s data_interval_start=%s fresh=%s",
             name,
             freshness_field,
             max_freshness,
             data_interval_start,
+            is_fresh,
         )
-        return max_freshness > data_interval_start
+        return is_fresh
+
+    def _stall_callback(context: Any) -> None:
+        """Fires once per run, when a soft_fail timeout converts into a SKIP.
+
+        A skip caused by ordinary batch lag and a skip caused by a dead feed are
+        indistinguishable from the task state alone, which is the cost of soft_fail. This
+        turns the second case into a structured alert while leaving the first silent.
+        """
+        if stall_after_days is None:
+            return
+        try:
+            max_freshness = _max_freshness()
+        except Exception:
+            # Never let the alerting path mask the skip it is reporting on.
+            logger.exception("[%s] stall check could not reach the source", name)
+            return
+        lag_days = (pendulum.now("UTC") - max_freshness).total_days()
+        if lag_days <= stall_after_days:
+            return
+        logger.error(
+            json.dumps(
+                {
+                    "alert": "source_publication_stall",
+                    "dag_id": f"{name}_pipeline",
+                    "task_id": "freshness_sensor",
+                    "source": socrata_id,
+                    "freshness_field": freshness_field,
+                    "max_published_at": max_freshness.to_iso8601_string(),
+                    "lag_days": round(lag_days, 2),
+                    "stall_after_days": stall_after_days,
+                    "message": (
+                        "Source has not published past the threshold. soft_fail SKIPPED this "
+                        "task rather than failing it, so this line is the only signal that "
+                        "the lag has stopped being ordinary."
+                    ),
+                }
+            )
+        )
 
     @dag(
         dag_id=f"{name}_pipeline",
@@ -119,7 +180,9 @@ def build_source_dag(cfg: dict[str, Any]):
             mode="reschedule",
             poke_interval=300,
             timeout=60 * 60 * 6,
+            soft_fail=soft_fail,
             on_failure_callback=alert_callback,
+            on_skipped_callback=_stall_callback,
         )
 
         @task(on_failure_callback=alert_callback)

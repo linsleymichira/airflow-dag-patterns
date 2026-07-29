@@ -13,14 +13,14 @@ sources:
           - name: created_date
             tests: [not_null]
 
-  - name: raw_taxi
-    schema: raw_taxi
-    description: NYC Yellow Taxi trips landed by the factory-generated nyc_taxi_pipeline DAG.
+  - name: raw_collisions
+    schema: raw_collisions
+    description: NYC Motor Vehicle Collisions landed by the factory-generated nyc_collisions_pipeline DAG.
     tables:
       - name: records
-        description: One row per trip (factory schema; primary key = trip_id; payload preserved in `raw`).
+        description: One row per crash (factory schema, primary key = collision_id, payload preserved in `raw`).
         columns:
-          - name: trip_id
+          - name: collision_id
             tests: [not_null, unique]
 
   - name: raw_noise

@@ -21,7 +21,7 @@ AIRFLOW_HOME = Path(os.environ.get("AIRFLOW_HOME", "/usr/local/airflow"))
 DBT_PROJECT_DIR = AIRFLOW_HOME / "dbt_project"
 
 RAW_311_ASSET = Asset("raw_311")
-RAW_TAXI_ASSET = Asset("raw_taxi")
+RAW_COLLISIONS_ASSET = Asset("raw_collisions")
 RAW_NOISE_ASSET = Asset("raw_noise")
 MART_ASSET = Asset("mart_complaints_daily")
 
@@ -31,7 +31,7 @@ MART_ASSET = Asset("mart_complaints_daily")
     start_date=pendulum.datetime(2026, 5, 1, tz="UTC"),
     # `[a, b, c]` is AND in Airflow 3 (DAG waits for *all* to update since last run).
     # We want OR semantics — fire whenever any source lands — so use the | operator.
-    schedule=(RAW_311_ASSET | RAW_TAXI_ASSET | RAW_NOISE_ASSET),
+    schedule=(RAW_311_ASSET | RAW_COLLISIONS_ASSET | RAW_NOISE_ASSET),
     catchup=False,
     max_active_runs=1,
     default_args={

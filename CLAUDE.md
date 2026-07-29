@@ -42,16 +42,26 @@ DAG code imports from the Airflow 3 Task SDK and the split-out `standard` provid
 - `from airflow.providers.standard.operators.bash import BashOperator`
 - `from airflow.providers.standard.sensors.python import PythonSensor`
 
-## Deliberate landmine: the freshness TODO is not a bug
+## The freshness rule is implemented (this section previously said otherwise)
 
-`dags/nyc_311_pipeline.py::_check_freshness` intentionally ends in `raise NotImplementedError` behind a `TODO(human)` marker. It is a teaching hook (the repo's central design decision: how stale is too stale to run), not a defect. Do not "fix" it by inventing a return value unless the user explicitly asks. The factory peers in `dags/factories/source_factory.py` ship a working default rule (`max_freshness > data_interval_start`), so those DAGs run out of the box while the reference DAG's sensor stays open by design.
+`[Updated: 2026-07-29]` Previously this section described `dags/nyc_311_pipeline.py::_check_freshness` as a deliberate teaching landmine ending in `raise NotImplementedError` behind a `TODO(human)` marker, and told you not to "fix" it. That is stale. The function is fully implemented at `dags/nyc_311_pipeline.py:48-95` and there is no `NotImplementedError` or `TODO(human)` anywhere in the file.
+
+The shipped rule polls `max(:updated_at)`, separately counts rows falling in the interval, and returns:
+
+```python
+max_updated_at > data_interval_start and row_count >= min_new_rows
+```
+
+Both conditions are load-bearing. `max_updated_at` alone fires on any dataset touch and wakes the dbt DAG for an extract that lands nothing. `row_count` alone passes a stale interval whose rows were counted on an earlier poll. The floor is read from an Airflow Variable (`nyc_311_min_new_rows`, default 1) rather than hardcoded, because NYC 311's weekend cadence makes the right threshold environment-specific.
+
+The factory peers in `dags/factories/source_factory.py` ship a simpler default rule (`max_freshness > data_interval_start`) with no row-count arm, so the two sensors are deliberately not identical.
 
 ## Asset wiring is string-coupled across files
 
 Data-aware scheduling is keyed on Asset URI strings, defined independently in multiple files. Renaming a URI in one place silently breaks the trigger.
 
-- Producers: `load_to_duckdb` outlets `Asset("raw_311")`, and the factory outlets `Asset(asset_uri)` per source (`raw_taxi`, `raw_noise`).
-- Consumer: `dags/nyc_311_dbt.py` subscribes with `schedule=(RAW_311_ASSET | RAW_TAXI_ASSET | RAW_NOISE_ASSET)`.
+- Producers: `load_to_duckdb` outlets `Asset("raw_311")`, and the factory outlets `Asset(asset_uri)` per source (`raw_collisions`, `raw_noise`).
+- Consumer: `dags/nyc_311_dbt.py` subscribes with `schedule=(RAW_311_ASSET | RAW_COLLISIONS_ASSET | RAW_NOISE_ASSET)`.
 - Semantics matter: `|` is OR (fire when ANY source lands). A list `[a, b, c]` would be AND (wait for ALL). The dbt DAG wants OR, hence the `|` operator, not a list.
 
 ## The DAG factory and its test contract
