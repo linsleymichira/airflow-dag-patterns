@@ -252,8 +252,7 @@ MIT  see [`LICENSE`](LICENSE).
 
 ### Author
 
-Associate People BI Analyst @ JD North America (JDNA). I run production GCP pipelines (Airflow + dbt + BigQuery + Data Vault 2.0) for People + Finance teams across a 7-brand retail portfolio. This repo is the public reference for the Airflow patterns I use at work.
+People Analytics & Automation Data Analyst @ JD North America (JDNA). I run production GCP pipelines (Airflow + dbt + BigQuery + Data Vault 2.0) for People + Finance teams across a 7-brand retail portfolio. This repo is the public reference for the Airflow patterns I use at work.
 
 📧 linsleymichira@outlook.com
 💼 [LinkedIn](https://linkedin.com/in/linsley-michira)
-🔗 [linsleymichira.com](https://linsleymichira.com)
