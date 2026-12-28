@@ -11,5 +11,6 @@ select
     nullif(trim(borough), '') as borough,
     status,
     resolution_description,
-    cast(created_date as date) as complaint_date
+    cast(created_date as date) as complaint_date,
+    _loaded_at
 from {{ source('raw_311', 'complaints') }}

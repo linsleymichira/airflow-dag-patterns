@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pendulum
 import pytest
 import yaml
 from airflow.models import DagBag
@@ -56,3 +57,11 @@ def test_total_dag_count(dag_bag: DagBag) -> None:
     assert len(dag_bag.dags) == expected_total, (
         f"Expected {expected_total} DAGs, got {len(dag_bag.dags)}: {set(dag_bag.dag_ids)}"
     )
+
+
+def test_ingest_dags_cover_a_real_interval(dag_bag: DagBag) -> None:
+    """A bare cron string in Airflow 3 yields start == end, which loads zero rows and still succeeds."""
+    run_after = pendulum.datetime(2026, 5, 2, tz="UTC")
+    for dag_id in {"nyc_311_pipeline"} | _expected_factory_dag_ids():
+        interval = dag_bag.dags[dag_id].timetable.infer_manual_data_interval(run_after=run_after)
+        assert interval.start < interval.end, f"{dag_id} has an empty data interval"

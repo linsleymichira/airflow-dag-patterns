@@ -42,16 +42,25 @@ DAG code imports from the Airflow 3 Task SDK and the split-out `standard` provid
 - `from airflow.providers.standard.operators.bash import BashOperator`
 - `from airflow.providers.standard.sensors.python import PythonSensor`
 
-## Deliberate landmine: the freshness TODO is not a bug
+## Two freshness rules
 
-`dags/nyc_311_pipeline.py::_check_freshness` intentionally ends in `raise NotImplementedError` behind a `TODO(human)` marker. It is a teaching hook (the repo's central design decision: how stale is too stale to run), not a defect. Do not "fix" it by inventing a return value unless the user explicitly asks. The factory peers in `dags/factories/source_factory.py` ship a working default rule (`max_freshness > data_interval_start`), so those DAGs run out of the box while the reference DAG's sensor stays open by design.
+- `dags/nyc_311_pipeline.py::_check_freshness` passes when the dataset's latest `:updated_at` is after the interval start and at least `nyc_311_min_new_rows` rows (Airflow Variable, default 1) changed since then.
+- The factory's rule in `dags/factories/source_factory.py` is simpler: the source's latest timestamp is at or after the interval start. A source can set `soft_fail: true` so a sensor timeout is skipped instead of failed.
+
+## Schedules use CronDataIntervalTimetable on purpose
+
+A bare `"@daily"` in Airflow 3 gives a zero-length interval, so the extract asks for an empty range and loads nothing while the run succeeds. Every ingest DAG uses `CronDataIntervalTimetable`, and `test_ingest_dags_cover_a_real_interval` guards it. Do not simplify it back to a string.
+
+## DuckDB has one writer
+
+Every load task and `dbt_build` run in the one-slot `duckdb` pool, created from `airflow_settings.yaml` by `astro dev start`. Outside Astro, create it with `airflow pools set duckdb 1 "one writer"`, or those tasks never start.
 
 ## Asset wiring is string-coupled across files
 
 Data-aware scheduling is keyed on Asset URI strings, defined independently in multiple files. Renaming a URI in one place silently breaks the trigger.
 
-- Producers: `load_to_duckdb` outlets `Asset("raw_311")`, and the factory outlets `Asset(asset_uri)` per source (`raw_taxi`, `raw_noise`).
-- Consumer: `dags/nyc_311_dbt.py` subscribes with `schedule=(RAW_311_ASSET | RAW_TAXI_ASSET | RAW_NOISE_ASSET)`.
+- Producers: `load_to_duckdb` outlets `Asset("raw_311")`, and the factory outlets `Asset(asset_uri)` per source (`raw_collisions`, `raw_noise`).
+- Consumer: `dags/nyc_311_dbt.py` subscribes with `schedule=(RAW_311_ASSET | RAW_COLLISIONS_ASSET | RAW_NOISE_ASSET)`.
 - Semantics matter: `|` is OR (fire when ANY source lands). A list `[a, b, c]` would be AND (wait for ALL). The dbt DAG wants OR, hence the `|` operator, not a list.
 
 ## The DAG factory and its test contract
@@ -73,7 +82,7 @@ Both use `INSERT OR REPLACE` on the natural key for idempotency, so a rerun of t
 
 ## dbt layer
 
-One dbt DAG for all sources. `dbt build --select state:modified+ ... || dbt build` (the `|| dbt build` is a fallback because `state:modified+` needs a `--state` manifest that is not wired up here, so it falls through to a full build). Lineage lives in dbt, not Airflow, on purpose. `dbt_project/profiles.yml` targets DuckDB via `{{ env_var('AIRFLOW_HOME', ...) }}/include/nyc_311.duckdb` and is committed (no secrets, local file path). `mart_complaints_daily` is incremental with `delete+insert` on `[complaint_date, borough, complaint_type]`.
+One dbt DAG for all sources. Each run builds `--select source:<asset>+` for the Assets that triggered it, so Asset names must match the source names in `_sources.yml`. A manual run has no trigger and builds everything. Lineage lives in dbt, not Airflow, on purpose. `dbt_project/profiles.yml` targets DuckDB via `{{ env_var('AIRFLOW_HOME', ...) }}/include/nyc_311.duckdb` and is committed (no secrets, local file path). `mart_complaints_daily` is incremental with `delete+insert` on `complaint_date`, and it rebuilds every day that has rows loaded since the last build. There is no `packages.yml`. If one is added, `dbt deps` has to run in the image too.
 
 ## AIRFLOW_HOME is the anchor path
 
@@ -81,7 +90,7 @@ Everything resolves relative to `AIRFLOW_HOME` (default `/usr/local/airflow` in-
 
 ## Secrets
 
-The Socrata app token flows `.env` -> `airflow_settings.yaml` (`${SOCRATA_APP_TOKEN}`) -> Airflow Variable `socrata_app_token`, read in code via `Variable.get("socrata_app_token", default_var="")`. Never hardcode it. The DAG runs without a token (lower rate limit).
+The Socrata app token goes in `.env` as `AIRFLOW_VAR_SOCRATA_APP_TOKEN`, which Airflow reads as the Variable `socrata_app_token`. Code reads it via `Variable.get("socrata_app_token", default="")`. The Astro CLI does not expand `${VAR}` in `airflow_settings.yaml`, so do not route it through there. Never hardcode it. The DAG runs without a token (lower rate limit).
 
 ## Test path shim
 

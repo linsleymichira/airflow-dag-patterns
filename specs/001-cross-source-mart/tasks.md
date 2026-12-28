@@ -33,7 +33,7 @@ factory plus dbt project, not a `src/`-style app: DAG code lives in `dags/`, con
 - All three landing tables already carry `_loaded_at`: `raw_311.complaints`
   (`dags/nyc_311_pipeline.py:217`) and the factory's `raw_<x>.records`
   (`dags/factories/source_factory.py:190`). Staging only needs to project it.
-- `dbt_utils` is already declared in `dbt_project/packages.yml`, but neither `dbt_project/macros/`
+- `dbt_utils` is not declared yet (`dbt_project/packages.yml` was removed because nothing installed it, which broke every build), and neither `dbt_project/macros/`
   nor `dbt_project/tests/` exists yet, even though `dbt_project.yml` sets `macro-paths:
   ["macros"]` and `test-paths: ["tests"]`.
 - `tests/dags/test_dag_imports.py::test_total_dag_count` derives its expectation as
@@ -52,7 +52,7 @@ factory plus dbt project, not a `src/`-style app: DAG code lives in `dags/`, con
 **Purpose**: Make the dbt project able to hold a macro and resolve `dbt_utils`.
 
 - [ ] T001 Create the `dbt_project/macros/` and `dbt_project/tests/` directories. `dbt_project/dbt_project.yml` already points at both (`macro-paths: ["macros"]`, `test-paths: ["tests"]`) but neither exists: the macro dir holds T005's `normalize_borough`, and the tests dir holds T039's singular severity test
-- [ ] T002 Install dbt packages so `dbt_utils` test macros resolve: run `dbt deps --profiles-dir . --project-dir .` from `dbt_project/`
+- [ ] T002 Add `dbt_project/packages.yml` with `dbt-labs/dbt_utils` (`>=1.1.0,<2.0.0`), run `dbt deps` in the `Dockerfile`, and install dbt packages so `dbt_utils` test macros resolve: run `dbt deps --profiles-dir . --project-dir .` from `dbt_project/`
 
 ---
 

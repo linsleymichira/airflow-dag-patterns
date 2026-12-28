@@ -27,6 +27,7 @@ import requests
 import yaml
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.sdk import Asset, Variable, dag, task
+from airflow.timetables.interval import CronDataIntervalTimetable
 
 from include.callbacks import alert_callback
 
@@ -49,8 +50,24 @@ def _socrata_url(socrata_id: str) -> str:
     return f"{SOCRATA_BASE}/{socrata_id}.json"
 
 
-def _compose_where(freshness_field: str, start_iso: str, end_iso: str, extra: str | None) -> str:
-    clause = f"{freshness_field} >= '{start_iso}' AND {freshness_field} < '{end_iso}'"
+def _bound(freshness_field: str, moment: pendulum.DateTime) -> str:
+    """Format an interval bound the way Socrata expects for this field.
+
+    System fields such as :updated_at are UTC timestamps. Dataset columns such as crash_date
+    are "floating" timestamps with no zone, and Socrata rejects a trailing Z on those.
+    """
+    if freshness_field.startswith(":"):
+        return moment.to_iso8601_string()
+    return moment.format("YYYY-MM-DDTHH:mm:ss")
+
+
+def _compose_where(
+    freshness_field: str, start: pendulum.DateTime, end: pendulum.DateTime, extra: str | None
+) -> str:
+    clause = (
+        f"{freshness_field} >= '{_bound(freshness_field, start)}' "
+        f"AND {freshness_field} < '{_bound(freshness_field, end)}'"
+    )
     return f"({clause}) AND ({extra})" if extra else clause
 
 
@@ -68,6 +85,7 @@ def build_source_dag(cfg: dict[str, Any]):
     asset_uri = cfg["asset_uri"]
     schedule = cfg.get("schedule", "@daily")
     where_filter = cfg.get("where_filter")
+    soft_fail = cfg.get("soft_fail", False)
     table = f"raw_{asset_uri.removeprefix('raw_')}"
 
     asset = Asset(asset_uri)
@@ -75,10 +93,9 @@ def build_source_dag(cfg: dict[str, Any]):
 
     def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
         # Factory peers ship with a safe default freshness rule so they're runnable
-        # out of the box: proceed iff the source's max freshness timestamp is newer
-        # than the interval start. The hand-written nyc_311_pipeline keeps the
-        # TODO(human) hook because that's where the production-grade rule (which
-        # adds a row-count threshold) is meant to be authored.
+        # out of the box: proceed iff the source's max freshness timestamp is at or after
+        # the interval start. The hand-written nyc_311_pipeline uses a stricter
+        # rule that also needs a minimum number of new rows.
         response = requests.get(
             socrata_url,
             params={"$select": f"max({freshness_field}) AS max_freshness"},
@@ -95,12 +112,13 @@ def build_source_dag(cfg: dict[str, Any]):
             max_freshness,
             data_interval_start,
         )
-        return max_freshness > data_interval_start
+        return max_freshness >= data_interval_start
 
     @dag(
         dag_id=f"{name}_pipeline",
         start_date=pendulum.datetime(2026, 5, 1, tz="UTC"),
-        schedule=schedule,
+        # Full-length intervals; see the note in dags/nyc_311_pipeline.py.
+        schedule=CronDataIntervalTimetable(schedule, timezone="UTC"),
         catchup=False,
         max_active_runs=1,
         default_args={
@@ -119,6 +137,7 @@ def build_source_dag(cfg: dict[str, Any]):
             mode="reschedule",
             poke_interval=300,
             timeout=60 * 60 * 6,
+            soft_fail=soft_fail,
             on_failure_callback=alert_callback,
         )
 
@@ -127,8 +146,8 @@ def build_source_dag(cfg: dict[str, Any]):
             assert data_interval_start is not None and data_interval_end is not None
             where_clause = _compose_where(
                 freshness_field,
-                data_interval_start.to_iso8601_string(),
-                data_interval_end.to_iso8601_string(),
+                data_interval_start,
+                data_interval_end,
                 where_filter,
             )
             rows: list[dict[str, Any]] = []
@@ -154,13 +173,10 @@ def build_source_dag(cfg: dict[str, Any]):
             logger.info("[%s] extracted %d rows", name, len(rows))
             return rows
 
-        @task(outlets=[asset], on_failure_callback=alert_callback)
+        @task(outlets=[asset], pool="duckdb", on_failure_callback=alert_callback)
         def load(rows: list[dict[str, Any]]) -> int:
             import json as _json
 
-            if not rows:
-                logger.info("[%s] no rows to load; emitting empty asset event", name)
-                return 0
             DUCKDB_PATH.parent.mkdir(parents=True, exist_ok=True)
             records = [
                 (
@@ -171,7 +187,7 @@ def build_source_dag(cfg: dict[str, Any]):
                 for r in rows
                 if r.get(primary_key) is not None
             ]
-            if not records:
+            if rows and not records:
                 # Surface the misconfig instead of silently emitting an empty Asset event.
                 # Usually means primary_key in sources.yaml doesn't match a real column in the
                 # Socrata response — check the source's API surface and update the YAML.
@@ -191,6 +207,10 @@ def build_source_dag(cfg: dict[str, Any]):
                     )
                     """
                 )
+                if not records:
+                    # The table still gets created, so dbt has something to read.
+                    logger.info("[%s] no rows to load; emitting empty asset event", name)
+                    return 0
                 conn.executemany(
                     f"""
                     INSERT OR REPLACE INTO {table}.records ({primary_key}, freshness_at, raw, _loaded_at)
