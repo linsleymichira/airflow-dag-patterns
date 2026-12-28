@@ -33,10 +33,10 @@ Run inside the scheduler container. The two windows are deliberately different l
 
 ```bash
 docker exec -it $(docker ps -qf name=scheduler) \
-  airflow dags backfill nyc_311_pipeline -s 2026-05-01 -e 2026-07-10
+  airflow backfill create --dag-id nyc_311_pipeline --from-date 2026-05-01 --to-date 2026-07-10
 
 docker exec -it $(docker ps -qf name=scheduler) \
-  airflow dags backfill nyc_collisions_pipeline -s 2026-05-01 -e 2026-06-10
+  airflow backfill create --dag-id nyc_collisions_pipeline --from-date 2026-05-01 --to-date 2026-06-10
 ```
 
 Resulting regions: `2026-05-01` to `2026-06-10` has both sources covered, and `2026-06-11` to

@@ -7,7 +7,8 @@
 
 airflow:
   connections: []
-  pools: []
-  variables:
-    - variable_name: socrata_app_token
-      variable_value: ${SOCRATA_APP_TOKEN}
+  pools:
+    - pool_name: duckdb
+      pool_slot: 1
+      pool_description: DuckDB allows one writing process at a time, so loads and dbt take turns.
+  variables: []  # socrata_app_token comes from .env; this file does not expand ${VAR}

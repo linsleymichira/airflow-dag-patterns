@@ -28,6 +28,7 @@ import pendulum
 import requests
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.sdk import Asset, Variable, dag, task
+from airflow.timetables.interval import CronDataIntervalTimetable
 
 from include.callbacks import alert_callback
 
@@ -98,7 +99,9 @@ def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
 @dag(
     dag_id="nyc_311_pipeline",
     start_date=pendulum.datetime(2026, 5, 1, tz="UTC"),
-    schedule="@daily",
+    # A bare "@daily" in Airflow 3 gives a zero-length interval (start == end), so the extract
+    # would ask for an empty time range and load nothing. This timetable covers the full day.
+    schedule=CronDataIntervalTimetable("@daily", timezone="UTC"),
     catchup=False,
     max_active_runs=1,
     default_args={
@@ -137,6 +140,7 @@ def nyc_311_pipeline():
             response = requests.get(
                 SOCRATA_BASE,
                 params={
+                    "$select": ":*, *",  # system fields such as :updated_at are hidden unless asked for
                     "$where": where_clause,
                     "$limit": PAGE_SIZE,
                     "$offset": page * PAGE_SIZE,
@@ -156,7 +160,8 @@ def nyc_311_pipeline():
         logger.info("extracted %d rows for [%s, %s)", len(rows), start_iso, end_iso)
         return rows
 
-    @task(outlets=[RAW_311_ASSET], on_failure_callback=alert_callback)
+    # The one-slot pool in airflow_settings.yaml keeps two tasks from opening the DuckDB file at once.
+    @task(outlets=[RAW_311_ASSET], pool="duckdb", on_failure_callback=alert_callback)
     def load_to_duckdb(rows: list[dict[str, Any]]) -> int:
         """Upsert rows into raw_311.complaints on unique_key.
 
@@ -166,10 +171,6 @@ def nyc_311_pipeline():
         Asset("raw_311") on success, triggering nyc_311_dbt downstream.
         """
         import json as _json
-
-        if not rows:
-            logger.info("no rows to load; emitting empty asset event")
-            return 0
 
         DUCKDB_PATH.parent.mkdir(parents=True, exist_ok=True)
         records = [
@@ -210,6 +211,10 @@ def nyc_311_pipeline():
                 )
                 """
             )
+            if not records:
+                # The table still gets created, so dbt has something to read.
+                logger.info("no rows to load; emitting empty asset event")
+                return 0
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO raw_311.complaints (

@@ -11,12 +11,12 @@ models:
       - name: complaint_type
         tests: [not_null]
 
-  - name: stg_taxi_trips
-    description: Typed view over raw_taxi.records (factory-landed yellow taxi trips).
+  - name: stg_collisions
+    description: Typed view over raw_collisions.records (factory-landed motor vehicle collisions).
     columns:
-      - name: trip_id
+      - name: collision_id
         tests: [not_null, unique]
-      - name: pickup_at
+      - name: crash_date
         tests: [not_null]
 
   - name: stg_noise_complaints

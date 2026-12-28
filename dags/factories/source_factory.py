@@ -16,6 +16,7 @@ production scale-out story: adding a source = a YAML diff, not a Python diff.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import requests
 import yaml
 from airflow.providers.standard.sensors.python import PythonSensor
 from airflow.sdk import Asset, Variable, dag, task
+from airflow.timetables.interval import CronDataIntervalTimetable
 
 from include.callbacks import alert_callback
 
@@ -49,8 +51,24 @@ def _socrata_url(socrata_id: str) -> str:
     return f"{SOCRATA_BASE}/{socrata_id}.json"
 
 
-def _compose_where(freshness_field: str, start_iso: str, end_iso: str, extra: str | None) -> str:
-    clause = f"{freshness_field} >= '{start_iso}' AND {freshness_field} < '{end_iso}'"
+def _bound(freshness_field: str, moment: pendulum.DateTime) -> str:
+    """Format an interval bound the way Socrata expects for this field.
+
+    System fields such as :updated_at are UTC timestamps. Dataset columns such as created_date
+    are "floating" timestamps with no zone, and Socrata rejects a trailing Z on those.
+    """
+    if freshness_field.startswith(":"):
+        return moment.to_iso8601_string()
+    return moment.format("YYYY-MM-DDTHH:mm:ss")
+
+
+def _compose_where(
+    freshness_field: str, start: pendulum.DateTime, end: pendulum.DateTime, extra: str | None
+) -> str:
+    clause = (
+        f"{freshness_field} >= '{_bound(freshness_field, start)}' "
+        f"AND {freshness_field} < '{_bound(freshness_field, end)}'"
+    )
     return f"({clause}) AND ({extra})" if extra else clause
 
 
@@ -68,17 +86,30 @@ def build_source_dag(cfg: dict[str, Any]):
     asset_uri = cfg["asset_uri"]
     schedule = cfg.get("schedule", "@daily")
     where_filter = cfg.get("where_filter")
+    # Opt-in per source, defaulting to False. A source that publishes continuously (311, noise)
+    # must still FAIL and page on a 6-hour sensor timeout, because for those a timeout means a
+    # genuine publication stall. A source that publishes in slow batches (collisions lag by
+    # roughly a month) would otherwise page on every bleeding-edge interval for normal lag.
+    # Setting this globally would silence the real stall alert on all three sources.
+    soft_fail = cfg.get("soft_fail", False)
+    # Skip-age alerting for soft_fail sources. soft_fail turns a timeout into a SKIP, which
+    # makes a permanent outage look exactly like ordinary lag. Past this many days of silence
+    # the source emits a structured stall alert while still skipping, so expected lag stays
+    # quiet and a real stall becomes observable. None disables the check.
+    #
+    # Deliberately fired from on_skipped_callback rather than from inside the poke. A
+    # reschedule-mode sensor polling every 5 minutes for 6 hours pokes ~72 times, so alerting
+    # per-poke would emit ~72 identical lines per run, which is the alert fatigue the repo's
+    # own design notes argue against. The skip callback fires exactly once, at the moment the
+    # timeout actually converts to a SKIP.
+    stall_after_days = cfg.get("stall_after_days")
     table = f"raw_{asset_uri.removeprefix('raw_')}"
 
     asset = Asset(asset_uri)
     socrata_url = _socrata_url(socrata_id)
 
-    def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
-        # Factory peers ship with a safe default freshness rule so they're runnable
-        # out of the box: proceed iff the source's max freshness timestamp is newer
-        # than the interval start. The hand-written nyc_311_pipeline keeps the
-        # TODO(human) hook because that's where the production-grade rule (which
-        # adds a row-count threshold) is meant to be authored.
+    def _max_freshness() -> pendulum.DateTime:
+        """Max value of the source's freshness field. Shared by the poke and the stall check."""
         response = requests.get(
             socrata_url,
             params={"$select": f"max({freshness_field}) AS max_freshness"},
@@ -86,21 +117,69 @@ def build_source_dag(cfg: dict[str, Any]):
             timeout=30,
         )
         response.raise_for_status()
-        raw_value = response.json()[0]["max_freshness"]
-        max_freshness = pendulum.parse(raw_value)
+        return pendulum.parse(response.json()[0]["max_freshness"])
+
+    def _check_freshness(data_interval_start: pendulum.DateTime, **_: Any) -> bool:
+        # Factory peers ship with a safe default freshness rule so they're runnable out of the
+        # box: proceed iff the source's max publication timestamp is newer than the interval
+        # start. For sources that expose one, freshness_field is a PUBLICATION timestamp
+        # (":updated_at"), so the same field drives the poke and the extract window and late
+        # arrivals stay reachable without a manual historical rerun.
+        max_freshness = _max_freshness()
+        is_fresh = max_freshness > data_interval_start
         logger.info(
-            "[%s] freshness poll: max_%s=%s data_interval_start=%s",
+            "[%s] freshness poll: max_%s=%s data_interval_start=%s fresh=%s",
             name,
             freshness_field,
             max_freshness,
             data_interval_start,
+            is_fresh,
         )
-        return max_freshness > data_interval_start
+        return is_fresh
+
+    def _stall_callback(context: Any) -> None:
+        """Fires once per run, when a soft_fail timeout converts into a SKIP.
+
+        A skip caused by ordinary batch lag and a skip caused by a dead feed are
+        indistinguishable from the task state alone, which is the cost of soft_fail. This
+        turns the second case into a structured alert while leaving the first silent.
+        """
+        if stall_after_days is None:
+            return
+        try:
+            max_freshness = _max_freshness()
+        except Exception:
+            # Never let the alerting path mask the skip it is reporting on.
+            logger.exception("[%s] stall check could not reach the source", name)
+            return
+        lag_days = (pendulum.now("UTC") - max_freshness).total_days()
+        if lag_days <= stall_after_days:
+            return
+        logger.error(
+            json.dumps(
+                {
+                    "alert": "source_publication_stall",
+                    "dag_id": f"{name}_pipeline",
+                    "task_id": "freshness_sensor",
+                    "source": socrata_id,
+                    "freshness_field": freshness_field,
+                    "max_published_at": max_freshness.to_iso8601_string(),
+                    "lag_days": round(lag_days, 2),
+                    "stall_after_days": stall_after_days,
+                    "message": (
+                        "Source has not published past the threshold. soft_fail SKIPPED this "
+                        "task rather than failing it, so this line is the only signal that "
+                        "the lag has stopped being ordinary."
+                    ),
+                }
+            )
+        )
 
     @dag(
         dag_id=f"{name}_pipeline",
         start_date=pendulum.datetime(2026, 5, 1, tz="UTC"),
-        schedule=schedule,
+        # Full-length intervals; see the note in dags/nyc_311_pipeline.py.
+        schedule=CronDataIntervalTimetable(schedule, timezone="UTC"),
         catchup=False,
         max_active_runs=1,
         default_args={
@@ -119,7 +198,9 @@ def build_source_dag(cfg: dict[str, Any]):
             mode="reschedule",
             poke_interval=300,
             timeout=60 * 60 * 6,
+            soft_fail=soft_fail,
             on_failure_callback=alert_callback,
+            on_skipped_callback=_stall_callback,
         )
 
         @task(on_failure_callback=alert_callback)
@@ -127,8 +208,8 @@ def build_source_dag(cfg: dict[str, Any]):
             assert data_interval_start is not None and data_interval_end is not None
             where_clause = _compose_where(
                 freshness_field,
-                data_interval_start.to_iso8601_string(),
-                data_interval_end.to_iso8601_string(),
+                data_interval_start,
+                data_interval_end,
                 where_filter,
             )
             rows: list[dict[str, Any]] = []
@@ -136,6 +217,7 @@ def build_source_dag(cfg: dict[str, Any]):
                 resp = requests.get(
                     socrata_url,
                     params={
+                        "$select": ":*, *",  # system fields such as :updated_at are hidden unless asked for
                         "$where": where_clause,
                         "$limit": PAGE_SIZE,
                         "$offset": page * PAGE_SIZE,
@@ -154,24 +236,19 @@ def build_source_dag(cfg: dict[str, Any]):
             logger.info("[%s] extracted %d rows", name, len(rows))
             return rows
 
-        @task(outlets=[asset], on_failure_callback=alert_callback)
+        @task(outlets=[asset], pool="duckdb", on_failure_callback=alert_callback)
         def load(rows: list[dict[str, Any]]) -> int:
-            import json as _json
-
-            if not rows:
-                logger.info("[%s] no rows to load; emitting empty asset event", name)
-                return 0
             DUCKDB_PATH.parent.mkdir(parents=True, exist_ok=True)
             records = [
                 (
                     str(r.get(primary_key)),
                     r.get(freshness_field.lstrip(":")) or r.get(freshness_field),
-                    _json.dumps(r),
+                    json.dumps(r),
                 )
                 for r in rows
                 if r.get(primary_key) is not None
             ]
-            if not records:
+            if rows and not records:
                 # Surface the misconfig instead of silently emitting an empty Asset event.
                 # Usually means primary_key in sources.yaml doesn't match a real column in the
                 # Socrata response — check the source's API surface and update the YAML.
@@ -191,6 +268,10 @@ def build_source_dag(cfg: dict[str, Any]):
                     )
                     """
                 )
+                if not records:
+                    # The table still gets created, so dbt has something to read.
+                    logger.info("[%s] no rows to load; emitting empty asset event", name)
+                    return 0
                 conn.executemany(
                     f"""
                     INSERT OR REPLACE INTO {table}.records ({primary_key}, freshness_at, raw, _loaded_at)
