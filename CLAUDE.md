@@ -45,7 +45,8 @@ DAG code imports from the Airflow 3 Task SDK and the split-out `standard` provid
 ## Two freshness rules
 
 - `dags/nyc_311_pipeline.py::_check_freshness` passes when the dataset's latest `:updated_at` is after the interval start and at least `nyc_311_min_new_rows` rows (Airflow Variable, default 1) changed since then.
-- The factory's rule in `dags/factories/source_factory.py` is simpler: the source's latest timestamp is at or after the interval start. A source can set `soft_fail: true` so a sensor timeout is skipped instead of failed.
+- The factory's rule in `dags/factories/source_factory.py` is simpler: the source's latest timestamp is newer than the interval start. A source that publishes in batches sets `soft_fail: true`, so a sensor timeout is skipped instead of failed, and `stall_after_days`, so a skip past that age logs a `source_publication_stall` line from `on_skipped_callback`.
+- Collisions window on `:updated_at`, not `crash_date`. The crash date is always weeks behind, so an event-date window never loads anything on schedule. `stg_collisions` reads `crash_date` from the JSON payload.
 
 ## Schedules use CronDataIntervalTimetable on purpose
 

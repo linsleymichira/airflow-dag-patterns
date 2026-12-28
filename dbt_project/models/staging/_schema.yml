@@ -12,7 +12,7 @@ models:
         tests: [not_null]
 
   - name: stg_collisions
-    description: Typed view over raw_collisions.records (factory-landed traffic crashes).
+    description: Typed view over raw_collisions.records (factory-landed motor vehicle collisions).
     columns:
       - name: collision_id
         tests: [not_null, unique]

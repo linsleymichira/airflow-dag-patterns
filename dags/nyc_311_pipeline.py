@@ -140,6 +140,7 @@ def nyc_311_pipeline():
             response = requests.get(
                 SOCRATA_BASE,
                 params={
+                    "$select": ":*, *",  # system fields such as :updated_at are hidden unless asked for
                     "$where": where_clause,
                     "$limit": PAGE_SIZE,
                     "$offset": page * PAGE_SIZE,

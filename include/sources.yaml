@@ -9,22 +9,47 @@
 #   primary_key     — column name used for INSERT OR REPLACE keying
 #   freshness_field — column polled by the freshness sensor and used for $where bounds
 #                     (e.g. ":updated_at" for the system field, or a domain column like
-#                     "crash_date" to load by event date)
+#                     "crash_date" for datasets without a system field)
 #   asset_uri       — Airflow 3 Asset URI emitted on successful load
 #   schedule        — cron string or @preset
 #   where_filter    — optional Socrata $where clause AND-ed onto the freshness window
 #                     (useful when the same dataset feeds multiple downstreams with
 #                     different filters; see nyc_noise_complaints below)
-#   soft_fail       — optional; true marks a sensor timeout as skipped instead of failed
+#   soft_fail:        optional bool, default false. true makes a freshness-sensor timeout
+#                     SKIP rather than FAIL, for sources that publish in slow batches.
+#                     Leave unset for continuously-published sources so a timeout still pages.
+#   stall_after_days: optional int. Pairs with soft_fail. Once the publication gap exceeds
+#                     this, the skip callback logs a structured stall alert (once per run,
+#                     not once per poke), so a permanent outage stops looking like ordinary lag.
 
 sources:
+  # Replaced nyc_taxi (gkne-dk5s) on 2026-07-29. That dataset is the frozen "2014 Yellow Taxi
+  # Trip Data" archive: last updated 2016-02-10, no unique key column, and no
+  # `tpep_pickup_datetime` column (the real one is `pickup_datetime`), so its freshness sensor
+  # could never return True against a 2026 data_interval_start. Motor Vehicle Collisions is
+  # live, has a real natural key, and is the crash source the 001-cross-source-mart spec
+  # already assumes.
   - name: nyc_collisions
     socrata_id: h9gi-nx95
     primary_key: collision_id
-    freshness_field: crash_date
+    # Publication timestamp, NOT crash_date. It drives both the sensor and the extract window,
+    # so a crash revised or published months after the event still lands in the run that
+    # publishes it. Windowing on crash_date instead would make late arrivals reachable only by
+    # manually rerunning an old interval, because max(crash_date) stops advancing once NYC
+    # finishes a batch. The mart keeps its event-date grain regardless: stg_collisions reads
+    # crash_date out of the JSON payload rather than from freshness_at.
+    freshness_field: ":updated_at"
     asset_uri: raw_collisions
     schedule: "@daily"
-    soft_fail: true   # crashes publish about monthly, so a sensor timeout is lag, not a fault
+    # NYC publishes crashes in slow batches, roughly monthly, so a current interval legitimately
+    # has no data yet and the sensor times out after 6 hours. soft_fail SKIPS the task instead of
+    # failing it, which keeps expected lag distinguishable from a genuine publication stall.
+    # Deliberately NOT set on nyc_noise_complaints, which publishes continuously.
+    soft_fail: true
+    # Paired with soft_fail. Crashes publish roughly monthly, so 45 days of silence is beyond
+    # ordinary batch cadence and is the point where a skip stops meaning "not yet" and starts
+    # meaning "something is wrong". Without this, soft_fail would hide a permanent outage.
+    stall_after_days: 45
 
   - name: nyc_noise_complaints
     socrata_id: erm2-nwe9

@@ -12,41 +12,9 @@ Built entirely on public NYC Open Data (Socrata). No employer or proprietary dat
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    api["NYC Open Data (Socrata API)"]
-    yaml["include/sources.yaml"] -->|"read when Airflow parses the file"| factory["dags/factories/source_factory.py"]
+![Architecture: Socrata sources feed one hand-written DAG and two factory-generated DAGs, whose Assets trigger one dbt DAG over DuckDB](docs/architecture.svg)
 
-    subgraph ref["nyc_311_pipeline (hand-written, daily)"]
-        f1["freshness_sensor<br/>reschedule mode"] --> e1["extract_311<br/>bounded by data interval"] --> l1["load_to_duckdb<br/>upsert on unique_key"]
-    end
-
-    subgraph gen["Factory-generated DAGs, same three steps"]
-        crash["nyc_collisions_pipeline<br/>daily"]
-        noise["nyc_noise_complaints_pipeline<br/>daily"]
-    end
-
-    api --> f1
-    api --> gen
-    factory --> gen
-
-    l1 --> a1(["Asset raw_311"])
-    crash --> a2(["Asset raw_collisions"])
-    noise --> a3(["Asset raw_noise"])
-
-    a1 --> any{"any one<br/>updates"}
-    a2 --> any
-    a3 --> any
-    any --> dbt["nyc_311_dbt<br/>dbt build --select source:asset+"]
-    dbt --> mart(["Asset mart_complaints_daily"])
-
-    db[("DuckDB file<br/>include/nyc_311.duckdb")]
-    l1 -.-> db
-    gen -.-> db
-    db <-.->|"reads raw, writes models"| dbt
-```
-
-Solid arrows show what triggers or feeds what. Dotted arrows show reads and writes to the DuckDB file. Every task also sets `on_failure_callback=alert_callback` from `include/callbacks.py`. DuckDB allows one writing process at a time, so the load tasks and dbt share a one-slot Airflow pool and take turns.
+Every task also sets `on_failure_callback=alert_callback` from `include/callbacks.py`. DuckDB allows one writing process at a time, so the load tasks and dbt share a one-slot Airflow pool and take turns.
 
 ---
 
@@ -85,7 +53,7 @@ The schedule is `raw_311 | raw_collisions | raw_noise`. The `|` means "any of th
 
 |Function|What it does|
 |---|---|
-|`build_source_dag(cfg)`|Takes one entry from `sources.yaml` and returns a DAG with the same sensor, extract, and load steps. Its sensor uses a simpler rule: the source's latest timestamp is at or after the interval start.|
+|`build_source_dag(cfg)`|Takes one entry from `sources.yaml` and returns a DAG with the same sensor, extract, and load steps. Its sensor uses a simpler rule: the source's latest timestamp is newer than the interval start.|
 |`register_dags()`|Loops over the YAML and puts each DAG in the module's globals, which is where Airflow looks for DAGs.|
 
 ```yaml
@@ -100,10 +68,11 @@ sources:
   - name: nyc_collisions
     socrata_id: h9gi-nx95
     primary_key: collision_id
-    freshness_field: crash_date
+    freshness_field: ":updated_at"   # publication time, so late arrivals land
     asset_uri: raw_collisions
     schedule: "@daily"
-    soft_fail: true   # optional: a sensor timeout is skipped, not failed
+    soft_fail: true                  # optional: a timeout is lag, so skip it
+    stall_after_days: 45             # optional: past this, the skip logs an alert
 ```
 
 The factory lands every source in the same shape: key, freshness timestamp, load time, and the raw JSON. Typed columns are pulled out later in dbt staging, so the factory never needs to know a source's schema. The hand-written DAG lands typed columns instead.
@@ -163,10 +132,9 @@ The tests check that every DAG file imports, that both hand-written DAGs load, t
 
 ## Known limits
 
-- **Crash data arrives in batches.** The city publishes it about monthly, so most daily runs of `nyc_collisions_pipeline` time out and are marked skipped. Backfill the dates once they are published.
+- **Crash data arrives in batches.** The city publishes it about monthly, so most daily runs of `nyc_collisions_pipeline` are marked skipped. The run for the day of publication loads the whole batch.
 - **One run loads at most 50,000 rows.** Past that, the extract logs a warning and drops the rest.
 - **An empty load still emits its Asset**, so the dbt DAG can run with nothing new.
-- **The `updated_at` columns stay empty.** Socrata only returns `:updated_at` when a query selects it, and the extracts don't.
 
 ---
 
@@ -178,7 +146,11 @@ The tests check that every DAG file imports, that both hand-written DAGs load, t
 
 **Why `CronDataIntervalTimetable` and not just `"@daily"`?** Airflow 3 changed what a bare cron string means. A run's interval now starts and ends at the same moment, so a bounded extract asks for an empty range, loads nothing, and still shows as successful. The timetable brings back day-long intervals, and a test checks for it.
 
-**Has the backfill been tested?** Yes, against a stand-in for the city's API. On Airflow 3.2.1 with real DuckDB and dbt, `airflow backfill create` ran all three ingest DAGs for May 1 to 3, 2026. Every load and dbt run succeeded. A second pass of one day, with one older request changed in between, updated that request and added no duplicates.
+**Why does the crash source load by publication time?** Crashes show up weeks after they happen. A window on `crash_date` closes long before the data exists, so daily runs would never load it. A window on `:updated_at` puts each crash in the run for the day it was published or revised. Staging reads `crash_date` from the payload, so a June crash published in August still counts in June.
+
+**What stops a skipped sensor from hiding an outage?** `stall_after_days`. A skip looks the same for normal lag and for a dead feed, so once the newest record is older than the limit, the skip also writes a structured `source_publication_stall` line.
+
+**Has the backfill been tested?** Yes, against a stand-in for the city's API. On Airflow 3.2.1 with real DuckDB and dbt, `airflow backfill create` loaded 311 and noise data for May 1 to 3, 2026. A second pass of one day, with one older request changed in between, updated that request and added no duplicates. For crashes, the stand-in published May's records in June. The May runs were skipped, and the run for the publication day loaded them under their May dates.
 
 **Why Assets and not `TriggerDagRunOperator` or `ExternalTaskSensor`?** `TriggerDagRunOperator` makes the upstream DAG name each DAG it starts. `ExternalTaskSensor` makes the downstream DAG poll for a specific run, which breaks when the two schedules don't line up. With Assets, neither DAG names the other, and any number of DAGs can listen to the same Asset.
 
